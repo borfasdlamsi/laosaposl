@@ -3097,33 +3097,53 @@ def next_delay(speed_mode: str) -> float:
     return random.uniform(50.0, 60.0)
 
 
-def _rename_thread_by_session(session_id: str, ua: str, tid_str: str, nc_title: str) -> tuple[bool, str]:
-    """Renames a single thread using WS socket (with REST fallback)."""
+def _open_ws_sock(session_id: str, ua: str, timeout: float = 8.0):
+    """Open ONE connected igrapiweb socket. Raises on failure. The caller owns it: reuse it for every
+    send/rename in a job and disconnect it once, when the job itself stops - not per message."""
+    sock = make_ig_web_socket(sessionid=session_id, user_agent=ua)
+    last_exc = None
+    for mode in ("dgw", "iris"):
+        try:
+            sock.connect(dm_receive=mode)
+            _apply_sock_timeout(sock, timeout)
+            return sock
+        except Exception as exc:
+            last_exc = exc
+    raise last_exc or RuntimeError("could not connect")
+
+
+def _close_ws_sock(sock):
+    if sock is not None:
+        try:
+            sock.disconnect()
+        except Exception:
+            pass
+
+
+def _rename_thread_by_session(session_id: str, ua: str, tid_str: str, nc_title: str, sock=None,
+                               allow_own_socket: bool = True) -> tuple[bool, str]:
+    """Renames a single thread. Pass an already-connected `sock` (from _open_ws_sock) to reuse it instead
+    of opening a brand-new WebSocket connection for this one rename - repeatedly opening and closing
+    connections for every message is itself an automation signal that can earn warnings or a logout.
+    A caller managing its own persistent connection passes sock=None with allow_own_socket=False while
+    that connection is temporarily down, so this falls straight to the REST fallback instead of opening
+    a one-off socket of its own (see _send_and_rename_ws_gc for the same pattern)."""
     if not nc_title:
         return True, ""
     err_msg = ""
+    owns_sock = sock is None
 
-    if IGRAPIWEB_AVAILABLE and make_ig_web_socket is not None:
-        sock = None
+    if IGRAPIWEB_AVAILABLE and make_ig_web_socket is not None and (sock is not None or allow_own_socket):
         try:
-            sock = make_ig_web_socket(sessionid=session_id, user_agent=ua)
-            for mode in ("dgw", "iris"):
-                try:
-                    sock.connect(dm_receive=mode)
-                    break
-                except Exception:
-                    continue
-            _apply_sock_timeout(sock, 8.0)
+            if sock is None:
+                sock = _open_ws_sock(session_id, ua)
             sock.rename_group(str(tid_str), nc_title[:75])
             return True, ""
         except Exception as exc:
             err_msg = str(exc)[:60]
         finally:
-            if sock is not None:
-                try:
-                    sock.disconnect()
-                except Exception:
-                    pass
+            if owns_sock:
+                _close_ws_sock(sock)
 
     try:
         resp = requests.post(
@@ -3153,6 +3173,7 @@ def _do_nc_after_send(
     ua: str,
     tid_str: str,
     nc_title: str,
+    sock=None,
 ):
     if not nc_title or not is_task_running(task_id):
         return
@@ -3163,7 +3184,7 @@ def _do_nc_after_send(
         except Exception as exc:
             log_task(task_id, f"NC err {tid_str}: {str(exc)[:40]}")
     elif session_id:
-        ok, err = _rename_thread_by_session(session_id, ua, tid_str, nc_title)
+        ok, err = _rename_thread_by_session(session_id, ua, tid_str, nc_title, sock=sock)
         if ok:
             log_task(task_id, f"NC updated {tid_str} -> {nc_title[:28]}")
         else:
@@ -3190,65 +3211,94 @@ def worker_loop(task_id: str):
     nc_title = format_nc_title(raw_nc) if (use_nc and raw_nc) else ""
     round_num = 0
 
-    while is_task_running(task_id):
+    # ONE WebSocket connection reused for the whole task (session-ID accounts only); see multi_gc_loop
+    # for why repeatedly opening/closing a connection for every message is worth avoiding.
+    task_sock, last_connect_try = None, 0.0
+
+    def _ensure_sock():
+        nonlocal task_sock, last_connect_try
+        if task_sock is not None or cl is not None or not session_id:
+            return
+        if time.time() - last_connect_try < WS_MIN_RECONNECT_GAP:
+            return
+        last_connect_try = time.time()
         try:
-            round_num += 1
-            nc_label = "NC:ON" if use_nc else "NC:OFF"
-            log_task(task_id, f"Round {round_num} started ({speed_mode}, {nc_label})")
-            for tid_str in thread_ids:
-                if not is_task_running(task_id):
-                    break
+            task_sock = _open_ws_sock(session_id, ua)
+            log_task(task_id, "Connected (1 persistent session for this task)")
+        except Exception as exc:
+            log_task(task_id, f"Connect failed: {str(exc)[:60]} (using REST for now)")
 
-                payload = build_expanded_message(single_line_tpl, target_name)
+    _ensure_sock()
 
-                sent = False
-                for attempt in range(1, MAX_RETRIES + 1):
+    try:
+        while is_task_running(task_id):
+            try:
+                round_num += 1
+                nc_label = "NC:ON" if use_nc else "NC:OFF"
+                log_task(task_id, f"Round {round_num} started ({speed_mode}, {nc_label})")
+                for tid_str in thread_ids:
                     if not is_task_running(task_id):
                         break
-                    try:
-                        if cl is not None:
-                            cl.direct_send(payload, thread_ids=[int(tid_str)])
-                            sent = True
-                        elif session_id:
-                            s_ok, _, s_err = _send_and_rename_ws_gc(
-                                session_id=session_id,
-                                ua=ua,
-                                tid_str=tid_str,
-                                text_body=payload,
-                                nc_title=None,
-                            )
-                            if not s_ok:
-                                raise RuntimeError(s_err or "send failed")
-                            sent = True
-                        else:
-                            raise RuntimeError("No sender client or session")
 
-                        with tasks_lock:
-                            GLOBAL_MESSAGES_SENT += 1
-                            if task_id in active_tasks:
-                                active_tasks[task_id]["msg_count"] += 1
-                        log_task(task_id, f"Sent to {tid_str}")
-                        break
-                    except Exception as exc:
-                        wait = 30 * attempt
-                        log_task(task_id, f"Retry {attempt}/{MAX_RETRIES} ({str(exc)[:35]}) in {wait}s")
-                        time.sleep(wait)
+                    payload = build_expanded_message(single_line_tpl, target_name)
 
-                if sent and use_nc and nc_title and is_task_running(task_id):
-                    _do_nc_after_send(task_id, cl, session_id, ua, tid_str, nc_title)
-                elif not sent and is_task_running(task_id):
-                    log_task(task_id, f"Skipped thread {tid_str} after retries")
+                    sent = False
+                    for attempt in range(1, MAX_RETRIES + 1):
+                        if not is_task_running(task_id):
+                            break
+                        try:
+                            if cl is not None:
+                                cl.direct_send(payload, thread_ids=[int(tid_str)])
+                                sent = True
+                            elif session_id:
+                                _ensure_sock()
+                                s_ok, _, s_err = _send_and_rename_ws_gc(
+                                    session_id=session_id,
+                                    ua=ua,
+                                    tid_str=tid_str,
+                                    text_body=payload,
+                                    nc_title=None,
+                                    sock=task_sock,
+                                    allow_own_socket=False,
+                                )
+                                if not s_ok:
+                                    if task_sock is not None:
+                                        _close_ws_sock(task_sock)
+                                        task_sock = None
+                                    raise RuntimeError(s_err or "send failed")
+                                sent = True
+                            else:
+                                raise RuntimeError("No sender client or session")
 
-                delay = next_delay(speed_mode)
-                log_task(task_id, f"Cooldown {delay:.1f}s ({speed_mode})")
-                slept = 0.0
-                while slept < delay and is_task_running(task_id):
-                    step = min(1.0, delay - slept)
-                    time.sleep(step)
-                    slept += step
-        except Exception as exc:
-            log_task(task_id, f"Loop error: {str(exc)[:40]} (resting 60s)")
-            time.sleep(60)
+                            with tasks_lock:
+                                GLOBAL_MESSAGES_SENT += 1
+                                if task_id in active_tasks:
+                                    active_tasks[task_id]["msg_count"] += 1
+                            log_task(task_id, f"Sent to {tid_str}")
+                            break
+                        except Exception as exc:
+                            wait = 30 * attempt
+                            log_task(task_id, f"Retry {attempt}/{MAX_RETRIES} ({str(exc)[:35]}) in {wait}s")
+                            time.sleep(wait)
+
+                    if sent and use_nc and nc_title and is_task_running(task_id):
+                        _ensure_sock()
+                        _do_nc_after_send(task_id, cl, session_id, ua, tid_str, nc_title, sock=task_sock)
+                    elif not sent and is_task_running(task_id):
+                        log_task(task_id, f"Skipped thread {tid_str} after retries")
+
+                    delay = next_delay(speed_mode)
+                    log_task(task_id, f"Cooldown {delay:.1f}s ({speed_mode})")
+                    slept = 0.0
+                    while slept < delay and is_task_running(task_id):
+                        step = min(1.0, delay - slept)
+                        time.sleep(step)
+                        slept += step
+            except Exception as exc:
+                log_task(task_id, f"Loop error: {str(exc)[:40]} (resting 60s)")
+                time.sleep(60)
+    finally:
+        _close_ws_sock(task_sock)
 
     log_task(task_id, "Stopped")
 
@@ -3280,23 +3330,29 @@ def log_multi_gc(job_id: str, msg: str, sent_inc: int = 0, rename_inc: int = 0):
     append_panel_log(f"MGC {job_id}", msg)
 
 
-def _send_and_rename_ws_gc(session_id: str, ua: str, tid_str: str, text_body: str, nc_title: Optional[str]) -> tuple[bool, bool, str]:
-    """Sends text and optionally renames GC using WS socket (with REST fallback for send & rename)."""
+def _send_and_rename_ws_gc(session_id: str, ua: str, tid_str: str, text_body: str, nc_title: Optional[str],
+                            sock=None, allow_own_socket: bool = True) -> tuple[bool, bool, str]:
+    """Sends text and optionally renames GC over WS, with a REST fallback for both.
+
+    Pass an already-connected `sock` (from _open_ws_sock) so a caller that is sending many messages -
+    a Multi-GC or single-task loop - reuses ONE connection instead of opening and closing a brand-new
+    WebSocket for every message and every rename. Repeated connect/disconnect churn like that is itself
+    an automation signal Instagram can flag, independent of how long the delay between messages is.
+
+    When such a caller's persistent connection is temporarily down, it passes sock=None WITH
+    allow_own_socket=False, so this function uses the REST fallback below rather than quietly opening
+    (and closing) its own one-off WebSocket, which would reintroduce the exact churn being avoided.
+    A one-off caller that has no persistent connection to manage leaves allow_own_socket at its default.
+    """
     sent_ok = False
     renamed_ok = False
     err_msg = ""
+    owns_sock = sock is None
 
-    if IGRAPIWEB_AVAILABLE and make_ig_web_socket is not None:
-        sock = None
+    if IGRAPIWEB_AVAILABLE and make_ig_web_socket is not None and (sock is not None or allow_own_socket):
         try:
-            sock = make_ig_web_socket(sessionid=session_id, user_agent=ua)
-            for mode in ("dgw", "iris"):
-                try:
-                    sock.connect(dm_receive=mode)
-                    break
-                except Exception:
-                    continue
-            _apply_sock_timeout(sock, 8.0)
+            if sock is None:
+                sock = _open_ws_sock(session_id, ua)
             res = sock.send_message(str(tid_str), {"text": text_body})
             if isinstance(res, dict) and (res.get("ok") is True or "message_id" in str(res)):
                 sent_ok = True
@@ -3311,11 +3367,8 @@ def _send_and_rename_ws_gc(session_id: str, ua: str, tid_str: str, text_body: st
                     renamed_ok = True
                 except Exception as exc:
                     err_msg = f"{err_msg}; nc:{str(exc)[:50]}".strip("; ")
-            if sock is not None:
-                try:
-                    sock.disconnect()
-                except Exception:
-                    pass
+            if owns_sock:
+                _close_ws_sock(sock)
 
     if not sent_ok:
         try:
@@ -3339,7 +3392,11 @@ def _send_and_rename_ws_gc(session_id: str, ua: str, tid_str: str, text_body: st
             err_msg = str(exc)[:80]
 
     if nc_title and not renamed_ok:
-        r_ok, r_err = _rename_thread_by_session(session_id, ua, tid_str, nc_title)
+        r_ok, r_err = _rename_thread_by_session(
+            session_id, ua, tid_str, nc_title,
+            sock=sock if not owns_sock else None,
+            allow_own_socket=allow_own_socket,
+        )
         if r_ok:
             renamed_ok = True
             err_msg = ""
@@ -3369,70 +3426,101 @@ def multi_gc_loop(job_id: str):
     title_tpl = get_active_group_title_template()
     round_num = 0
 
-    while is_multi_gc_running(job_id):
-        round_num += 1
-        log_multi_gc(job_id, f"Round {round_num} ({speed_mode}, {'with NC' if use_nc else 'without NC'})")
+    # ONE WebSocket connection for the whole job (session-ID accounts only; a saved `cl` account already
+    # reuses a single HTTP session and never touches this). Opening and closing a new connection for every
+    # message is itself an automation signal, so this job reconnects only when the connection actually
+    # breaks, and not more than once every MIN_RECONNECT_GAP seconds.
+    mgc_sock, last_connect_try = None, 0.0
 
-        for tid_str in thread_ids:
-            if not is_multi_gc_running(job_id):
-                break
+    def _ensure_sock():
+        nonlocal mgc_sock, last_connect_try
+        if mgc_sock is not None or cl is not None or not session_id:
+            return
+        if time.time() - last_connect_try < WS_MIN_RECONNECT_GAP:
+            return
+        last_connect_try = time.time()
+        try:
+            mgc_sock = _open_ws_sock(session_id, ua)
+            log_multi_gc(job_id, "Connected (1 persistent session for this job)")
+        except Exception as exc:
+            log_multi_gc(job_id, f"Connect failed: {str(exc)[:60]} (using REST for this round)")
 
-            if custom_text:
-                emoji = random.choice(WS_EMOJI_POOL)
-                payload = f"{custom_text} <{emoji}>{WS_FOOTER}"
-            else:
-                payload = build_expanded_message(single_line_tpl, target_name)
+    _ensure_sock()
 
-            nc_title = None
-            if use_nc:
-                base_nc = nc_text if nc_text else title_tpl
-                raw_nc = base_nc.replace("{TARGET}", target_name).strip() or target_name.strip() or "GC"
-                nc_title = format_nc_title(raw_nc)
+    try:
+        while is_multi_gc_running(job_id):
+            round_num += 1
+            log_multi_gc(job_id, f"Round {round_num} ({speed_mode}, {'with NC' if use_nc else 'without NC'})")
 
-            sent_ok = False
-            renamed_ok = False
-            last_err = ""
+            for tid_str in thread_ids:
+                if not is_multi_gc_running(job_id):
+                    break
 
-            if cl is not None:
-                try:
-                    cl.direct_send(payload, thread_ids=[int(tid_str)])
-                    sent_ok = True
-                except Exception as exc:
-                    last_err = str(exc)[:60]
+                if custom_text:
+                    emoji = random.choice(WS_EMOJI_POOL)
+                    payload = f"{custom_text} <{emoji}>{WS_FOOTER}"
+                else:
+                    payload = build_expanded_message(single_line_tpl, target_name)
 
-                if use_nc and nc_title:
-                    try:
-                        cl.direct_thread_update_title(int(tid_str), nc_title)
-                        renamed_ok = True
-                    except Exception as exc:
-                        last_err = f"{last_err}; nc:{str(exc)[:40]}".strip("; ")
-            elif session_id:
-                sent_ok, renamed_ok, last_err = _send_and_rename_ws_gc(
-                    session_id=session_id,
-                    ua=ua,
-                    tid_str=tid_str,
-                    text_body=payload,
-                    nc_title=nc_title if use_nc else None,
-                )
-
-            if sent_ok:
-                status_str = f"Sent -> {tid_str}"
+                nc_title = None
                 if use_nc:
-                    status_str += (" + NC" if renamed_ok else " (NC err)")
-                log_multi_gc(job_id, status_str, sent_inc=1, rename_inc=1 if renamed_ok else 0)
-            else:
-                log_multi_gc(job_id, f"Err {tid_str}: {last_err[:45]}")
+                    base_nc = nc_text if nc_text else title_tpl
+                    raw_nc = base_nc.replace("{TARGET}", target_name).strip() or target_name.strip() or "GC"
+                    nc_title = format_nc_title(raw_nc)
 
-            if not is_multi_gc_running(job_id):
-                break
+                sent_ok = False
+                renamed_ok = False
+                last_err = ""
 
-            delay = next_delay(speed_mode)
-            log_multi_gc(job_id, f"Next in {delay:.1f}s ({speed_mode})")
-            slept = 0.0
-            while slept < delay and is_multi_gc_running(job_id):
-                step = min(0.5, delay - slept)
-                time.sleep(step)
-                slept += step
+                if cl is not None:
+                    try:
+                        cl.direct_send(payload, thread_ids=[int(tid_str)])
+                        sent_ok = True
+                    except Exception as exc:
+                        last_err = str(exc)[:60]
+
+                    if use_nc and nc_title:
+                        try:
+                            cl.direct_thread_update_title(int(tid_str), nc_title)
+                            renamed_ok = True
+                        except Exception as exc:
+                            last_err = f"{last_err}; nc:{str(exc)[:40]}".strip("; ")
+                elif session_id:
+                    _ensure_sock()
+                    sent_ok, renamed_ok, last_err = _send_and_rename_ws_gc(
+                        session_id=session_id,
+                        ua=ua,
+                        tid_str=tid_str,
+                        text_body=payload,
+                        nc_title=nc_title if use_nc else None,
+                        sock=mgc_sock,
+                        allow_own_socket=False,
+                    )
+                    if not sent_ok and mgc_sock is not None:
+                        # the shared connection looks dead: drop it, so the next message reconnects once
+                        _close_ws_sock(mgc_sock)
+                        mgc_sock = None
+
+                if sent_ok:
+                    status_str = f"Sent -> {tid_str}"
+                    if use_nc:
+                        status_str += (" + NC" if renamed_ok else " (NC err)")
+                    log_multi_gc(job_id, status_str, sent_inc=1, rename_inc=1 if renamed_ok else 0)
+                else:
+                    log_multi_gc(job_id, f"Err {tid_str}: {last_err[:45]}")
+
+                if not is_multi_gc_running(job_id):
+                    break
+
+                delay = next_delay(speed_mode)
+                log_multi_gc(job_id, f"Next in {delay:.1f}s ({speed_mode})")
+                slept = 0.0
+                while slept < delay and is_multi_gc_running(job_id):
+                    step = min(0.5, delay - slept)
+                    time.sleep(step)
+                    slept += step
+    finally:
+        _close_ws_sock(mgc_sock)
 
     log_multi_gc(job_id, "Stopped")
 
@@ -3445,6 +3533,7 @@ def multi_gc_loop(job_id: str):
 
 FORWARD_MIN_CUSTOM_INTERVAL = 0.1     # seconds (custom interval floor)
 FORWARD_MIN_TOKEN_REFRESH_GAP = 15.0  # seconds; never re-scrape Instagram's pages more often than this
+WS_MIN_RECONNECT_GAP = 10.0           # seconds; never reopen a dropped Multi-GC / task WebSocket more often than this
 FORWARD_MAX_TEXT_LEN = 1000
 
 
